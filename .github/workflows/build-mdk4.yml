@@ -1,0 +1,139 @@
+name: Build mdk4 for OpenWrt
+
+on:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: "OpenWrt release version"
+        required: true
+        default: "25.12.2"
+        type: string
+      target:
+        description: "OpenWrt target"
+        required: true
+        default: "ath79"
+        type: string
+      subtarget:
+        description: "OpenWrt subtarget"
+        required: true
+        default: "nand"
+        type: string
+      publish_release:
+        description: "Publish built package to GitHub Releases"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential clang flex bison g++ gawk \
+            gcc-multilib g++-multilib gettext git libncurses-dev \
+            libssl-dev python3-setuptools rsync swig unzip \
+            zlib1g-dev file wget curl zstd xz-utils
+
+      - name: Resolve OpenWrt SDK URL
+        id: sdk
+        run: |
+          BASE_URL="https://downloads.openwrt.org/releases/${{ inputs.openwrt_version }}/targets/${{ inputs.target }}/${{ inputs.subtarget }}"
+          SDK_FILE=$(curl -fsSL "${BASE_URL}/sha256sums" \
+            | awk '{print $2}' \
+            | sed 's/^\*//' \
+            | grep -E '^openwrt-sdk-.*\.tar\.(zst|xz)$' \
+            | head -n1)
+
+          if [ -z "$SDK_FILE" ]; then
+            SDK_FILE=$(curl -fsSL "${BASE_URL}/" \
+              | grep -oE 'openwrt-sdk-[^"<>]+\.tar\.(zst|xz)' \
+              | head -n1)
+          fi
+
+          if [ -z "$SDK_FILE" ]; then
+            echo "ERROR: Could not find OpenWrt SDK in ${BASE_URL}/"
+            exit 1
+          fi
+
+          SDK_DIR=$(echo "$SDK_FILE" | sed -E 's/\.tar\.(zst|xz)$//')
+          echo "url=${BASE_URL}/${SDK_FILE}" >> "$GITHUB_OUTPUT"
+          echo "file=${SDK_FILE}" >> "$GITHUB_OUTPUT"
+          echo "dir=${SDK_DIR}" >> "$GITHUB_OUTPUT"
+          echo "Resolved SDK: ${BASE_URL}/${SDK_FILE}"
+
+      - name: Download and extract OpenWrt SDK
+        run: |
+          wget -q --show-progress "${{ steps.sdk.outputs.url }}" -O "${{ steps.sdk.outputs.file }}"
+          if [[ "${{ steps.sdk.outputs.file }}" == *.tar.zst ]]; then
+            tar --zstd -xf "${{ steps.sdk.outputs.file }}"
+          else
+            tar -xf "${{ steps.sdk.outputs.file }}"
+          fi
+          rm -f "${{ steps.sdk.outputs.file }}"
+
+      - name: Update feeds and install required libraries
+        working-directory: ${{ steps.sdk.outputs.dir }}
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install libnl-core libnl-genl libpcap
+
+      - name: Copy mdk4 package into SDK
+        run: |
+          rm -rf "${{ steps.sdk.outputs.dir }}/package/mdk4"
+          cp -r package/mdk4 "${{ steps.sdk.outputs.dir }}/package/mdk4"
+
+      - name: Compile dependencies and mdk4
+        working-directory: ${{ steps.sdk.outputs.dir }}
+        run: |
+          make defconfig
+          make package/libnl-core/compile -j"$(nproc)" || make package/libnl-core/compile V=s
+          make package/libnl-genl/compile -j"$(nproc)" || make package/libnl-genl/compile V=s
+          make package/libpcap/compile -j"$(nproc)" || make package/libpcap/compile V=s
+          make package/mdk4/compile V=s
+
+      - name: Collect built package
+        id: pkg
+        run: |
+          mkdir -p dist
+          FOUND=$(find "${{ steps.sdk.outputs.dir }}/bin/packages" -type f \( -name "mdk4*.apk" -o -name "mdk4*.ipk" \))
+          if [ -z "$FOUND" ]; then
+            echo "ERROR: No mdk4 package (.apk/.ipk) found!"
+            exit 1
+          fi
+          echo "Found packages:"
+          echo "$FOUND"
+          echo "$FOUND" | xargs -I{} cp "{}" dist/
+          ls -lh dist/
+          PKG_NAME=$(ls -1 dist/ | head -n1)
+          echo "pkg_name=${PKG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mdk4-openwrt-${{ inputs.openwrt_version }}-${{ inputs.target }}-${{ inputs.subtarget }}
+          path: dist/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: inputs.publish_release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v4.2-openwrt-${{ inputs.openwrt_version }}-${{ github.run_number }}
+          name: "mdk4 for OpenWrt ${{ inputs.openwrt_version }} (${{ inputs.target }}/${{ inputs.subtarget }})"
+          files: dist/*
+          body: |
+            Built automatically for **Dongwon T&I DW02-412H (128M)**.
+            - OpenWrt: `${{ inputs.openwrt_version }}`
+            - Target: `${{ inputs.target }}/${{ inputs.subtarget }}`
+            - Arch: `mips_24kc`
+            - Install on router: `apk add --allow-untrusted /tmp/${{ steps.pkg.outputs.pkg_name }}`
