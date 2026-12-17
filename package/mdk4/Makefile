@@ -28,7 +28,6 @@ define Package/mdk4/description
   library from the aircrack-ng project for frame injection.
 endef
 
-# استخدام += يحافظ على -I.. الداخلية داخل مجلد osdep
 TARGET_CPPFLAGS += \
 	-I$(STAGING_DIR)/usr/include \
 	-I$(STAGING_DIR)/usr/include/libnl3
